@@ -9,7 +9,12 @@ from datetime import datetime, timezone
 
 from formatter import format_digest, format_film
 from parser import find_latest_weekly_article, parse_article
-from telegram_bot import send_poster_album, send_poster_album_resilient, split_message
+from telegram_bot import (
+    send_poster_album,
+    send_poster_album_resilient,
+    split_message,
+    update_subscriber_delivery_status,
+)
 from tmdb import enrich_films
 app = Flask(__name__)
 
@@ -247,6 +252,35 @@ def webhook():
         return "Unauthorized", 403
 
     update = request.get_json(silent=True) or {}
+
+    member_update = update.get("my_chat_member")
+    if member_update:
+        chat = member_update.get("chat", {})
+        if chat.get("type") == "private":
+            telegram_id = chat.get("id")
+            new_status = member_update.get("new_chat_member", {}).get("status")
+            event_time = datetime.fromtimestamp(
+                member_update.get("date", datetime.now(timezone.utc).timestamp()),
+                timezone.utc,
+            ).isoformat()
+
+            if telegram_id and new_status == "kicked":
+                update_subscriber_delivery_status(
+                    telegram_id,
+                    "blocked",
+                    "bot_blocked_by_user",
+                    event_time,
+                )
+            elif telegram_id and new_status == "member":
+                # Unblocking does not automatically resubscribe the user; /start does.
+                update_subscriber_delivery_status(
+                    telegram_id,
+                    "unblocked",
+                    None,
+                    event_time,
+                )
+        return "OK", 200
+
     message = update.get("message", {})
 
     text = message.get("text", "")
@@ -281,7 +315,10 @@ def webhook():
                 "username": sender.get("username"),
                 "first_name": sender.get("first_name"),
                 "is_active": True,
-                "unsubscribed_at": None
+                "unsubscribed_at": None,
+                "delivery_status": "active",
+                "last_delivery_error": None,
+                "last_delivery_error_at": None,
             }
         )
 
@@ -297,7 +334,10 @@ def webhook():
             telegram_id,
             {
                 "is_active": False,
-                "unsubscribed_at": datetime.now(timezone.utc).isoformat()
+                "unsubscribed_at": datetime.now(timezone.utc).isoformat(),
+                "delivery_status": "stopped",
+                "last_delivery_error": None,
+                "last_delivery_error_at": None,
             }
         )
 

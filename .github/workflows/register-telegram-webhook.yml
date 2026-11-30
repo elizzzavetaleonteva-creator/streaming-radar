@@ -51,7 +51,7 @@ jobs:
           result = call_api("setWebhook", {
               "url": webhook_url,
               "secret_token": telegram_secret,
-              "allowed_updates": json.dumps(["message"]),
+              "allowed_updates": json.dumps(["message", "my_chat_member"]),
           })
           if not result.get("ok"):
               sys.exit("Telegram rejected the webhook registration.")

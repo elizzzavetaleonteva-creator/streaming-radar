@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from datetime import datetime, timezone
 import requests
 from dotenv import load_dotenv
 
@@ -11,6 +12,14 @@ load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY", "").strip()
+
+
+class TelegramAPIError(RuntimeError):
+    def __init__(self, method, status_code, description):
+        self.method = method
+        self.status_code = status_code
+        self.description = description
+        super().__init__(f"Telegram {method} failed (HTTP {status_code}): {description}")
 
 
 def split_message(text, max_length=4000):
@@ -142,9 +151,7 @@ def _telegram_post(method, payload, timeout=30, files=None):
         description = result.get("description") or "Unknown Telegram API error"
         if TOKEN and TOKEN in description:
             description = description.replace(TOKEN, "[redacted]")
-        raise RuntimeError(
-            f"Telegram {method} failed (HTTP {response.status_code}): {description}"
-        )
+        raise TelegramAPIError(method, response.status_code, description)
 
     return result.get("result")
 
@@ -267,6 +274,93 @@ def send_poster_album(chat_id, films):
     return True
 
 
+def classify_delivery_error(error):
+    description = str(getattr(error, "description", error)).lower()
+
+    if "bot was blocked by the user" in description:
+        return "blocked", "bot_blocked_by_user"
+    if "user is deactivated" in description:
+        return "unreachable", "user_deactivated"
+    if "chat not found" in description or "can't initiate conversation" in description:
+        return "unreachable", "chat_unavailable"
+    if "request failed" in description:
+        return "error", "telegram_request_error"
+    return "error", "telegram_api_error"
+
+
+def update_subscriber_delivery_status(
+    telegram_id, status, error_code=None, event_time=None
+):
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        raise RuntimeError("Supabase credentials are not configured")
+
+    now = event_time or datetime.now(timezone.utc).isoformat()
+    payload = {
+        "delivery_status": status,
+        "last_delivery_error": error_code,
+        "last_delivery_error_at": now if error_code else None,
+    }
+
+    if status in {"blocked", "unreachable", "stopped"}:
+        payload["is_active"] = False
+        payload["unsubscribed_at"] = now
+    elif status == "active":
+        payload["is_active"] = True
+        payload["unsubscribed_at"] = None
+
+    if status == "blocked":
+        payload["blocked_at"] = now
+
+    response = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/subscribers",
+        params={"telegram_id": f"eq.{telegram_id}"},
+        headers={
+            "apikey": SUPABASE_SECRET_KEY,
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        },
+        json=payload,
+        timeout=15,
+    )
+    response.raise_for_status()
+
+
+def clear_transient_delivery_error(telegram_id):
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        return
+
+    response = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/subscribers",
+        params={
+            "telegram_id": f"eq.{telegram_id}",
+            "delivery_status": "eq.error",
+        },
+        headers={
+            "apikey": SUPABASE_SECRET_KEY,
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        },
+        json={
+            "delivery_status": "active",
+            "last_delivery_error": None,
+            "last_delivery_error_at": None,
+        },
+        timeout=15,
+    )
+    response.raise_for_status()
+
+
+def _record_delivery_error(telegram_id, error):
+    status, error_code = classify_delivery_error(error)
+    try:
+        update_subscriber_delivery_status(telegram_id, status, error_code)
+    except Exception as status_error:
+        print(
+            "Could not save subscriber delivery status "
+            f"({type(status_error).__name__})"
+        )
+
+
 def send_telegram_message(text, films=None):
     if not TOKEN:
         raise ValueError("Не найден TELEGRAM_BOT_TOKEN")
@@ -300,10 +394,19 @@ def send_telegram_message(text, films=None):
                 time.sleep(0.05)
 
             successful += 1
+            try:
+                clear_transient_delivery_error(telegram_id)
+            except Exception as error:
+                print(
+                    "Could not clear subscriber delivery status "
+                    f"({type(error).__name__})"
+                )
 
-        except Exception:
+        except Exception as error:
             failed += 1
-            print("Ошибка отправки одному из подписчиков")
+            _record_delivery_error(telegram_id, error)
+            status, _ = classify_delivery_error(error)
+            print(f"Digest delivery failed for one subscriber ({status})")
 
         time.sleep(0.05)
 
