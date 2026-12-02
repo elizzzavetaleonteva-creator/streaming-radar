@@ -4,6 +4,7 @@ import json
 import os
 import time
 from datetime import datetime, timezone
+from uuid import uuid4
 import requests
 from dotenv import load_dotenv
 
@@ -107,7 +108,7 @@ def get_active_subscribers():
     response = requests.get(
         url,
         params={
-            "select": "telegram_id",
+            "select": "telegram_id,username,first_name",
             "is_active": "eq.true",
         },
         headers=headers,
@@ -118,7 +119,7 @@ def get_active_subscribers():
 
     subscribers = response.json()
 
-    return [subscriber["telegram_id"] for subscriber in subscribers]
+    return subscribers
 
 
 def _telegram_post(method, payload, timeout=30, files=None):
@@ -350,6 +351,74 @@ def clear_transient_delivery_error(telegram_id):
     response.raise_for_status()
 
 
+def create_digest_delivery_attempt(attempt_id, digest_url, subscribers, messages_total):
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        raise RuntimeError("Supabase credentials are not configured")
+
+    now = datetime.now(timezone.utc).isoformat()
+    rows = [
+        {
+            "attempt_id": attempt_id,
+            "digest_url": digest_url,
+            "telegram_id": subscriber["telegram_id"],
+            "username": subscriber.get("username"),
+            "first_name": subscriber.get("first_name"),
+            "status": "pending",
+            "messages_total": messages_total,
+            "started_at": now,
+        }
+        for subscriber in subscribers
+    ]
+    response = requests.post(
+        f"{SUPABASE_URL}/rest/v1/digest_deliveries",
+        headers={
+            "apikey": SUPABASE_SECRET_KEY,
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        },
+        json=rows,
+        timeout=30,
+    )
+    response.raise_for_status()
+
+
+def update_digest_delivery(
+    attempt_id,
+    telegram_id,
+    *,
+    status,
+    messages_sent,
+    error_code=None,
+    poster_status="not_requested",
+    poster_error_code=None,
+):
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        raise RuntimeError("Supabase credentials are not configured")
+
+    response = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/digest_deliveries",
+        params={
+            "attempt_id": f"eq.{attempt_id}",
+            "telegram_id": f"eq.{telegram_id}",
+        },
+        headers={
+            "apikey": SUPABASE_SECRET_KEY,
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        },
+        json={
+            "status": status,
+            "messages_sent": messages_sent,
+            "error_code": error_code,
+            "poster_status": poster_status,
+            "poster_error_code": poster_error_code,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        },
+        timeout=15,
+    )
+    response.raise_for_status()
+
+
 def _record_delivery_error(telegram_id, error):
     status, error_code = classify_delivery_error(error)
     try:
@@ -361,7 +430,7 @@ def _record_delivery_error(telegram_id, error):
         )
 
 
-def send_telegram_message(text, films=None):
+def send_telegram_message(text, films=None, digest_url=None):
     if not TOKEN:
         raise ValueError("Не найден TELEGRAM_BOT_TOKEN")
 
@@ -373,17 +442,36 @@ def send_telegram_message(text, films=None):
 
     messages = split_message(text)
 
+    attempt_id = str(uuid4())
+    try:
+        create_digest_delivery_attempt(
+            attempt_id, digest_url or "unknown", subscribers, len(messages)
+        )
+    except Exception as error:
+        print(
+            "Could not create digest delivery journal "
+            f"({type(error).__name__}); continuing with delivery"
+        )
+        attempt_id = None
+
     successful = 0
     failed = 0
 
     print(f"Активных подписчиков: {len(subscribers)}")
 
-    for telegram_id in subscribers:
+    for subscriber in subscribers:
+        telegram_id = subscriber["telegram_id"]
+        messages_sent = 0
+        poster_status = "not_requested"
+        poster_error_code = None
         try:
             if films:
                 try:
-                    send_poster_album(telegram_id, films)
+                    poster_sent = send_poster_album(telegram_id, films)
+                    poster_status = "sent" if poster_sent else "not_available"
                 except Exception as error:
+                    poster_status = "failed"
+                    _, poster_error_code = classify_delivery_error(error)
                     print(
                         "Poster album failed; continuing with digest "
                         f"({type(error).__name__})"
@@ -391,9 +479,25 @@ def send_telegram_message(text, films=None):
 
             for message in messages:
                 send_one_message(telegram_id, message)
+                messages_sent += 1
                 time.sleep(0.05)
 
             successful += 1
+            if attempt_id:
+                try:
+                    update_digest_delivery(
+                        attempt_id,
+                        telegram_id,
+                        status="delivered",
+                        messages_sent=messages_sent,
+                        poster_status=poster_status,
+                        poster_error_code=poster_error_code,
+                    )
+                except Exception as error:
+                    print(
+                        "Could not update digest delivery journal "
+                        f"({type(error).__name__})"
+                    )
             try:
                 clear_transient_delivery_error(telegram_id)
             except Exception as error:
@@ -405,7 +509,23 @@ def send_telegram_message(text, films=None):
         except Exception as error:
             failed += 1
             _record_delivery_error(telegram_id, error)
-            status, _ = classify_delivery_error(error)
+            status, error_code = classify_delivery_error(error)
+            if attempt_id:
+                try:
+                    update_digest_delivery(
+                        attempt_id,
+                        telegram_id,
+                        status="failed",
+                        messages_sent=messages_sent,
+                        error_code=error_code,
+                        poster_status=poster_status,
+                        poster_error_code=poster_error_code,
+                    )
+                except Exception as journal_error:
+                    print(
+                        "Could not update digest delivery journal "
+                        f"({type(journal_error).__name__})"
+                    )
             print(f"Digest delivery failed for one subscriber ({status})")
 
         time.sleep(0.05)
