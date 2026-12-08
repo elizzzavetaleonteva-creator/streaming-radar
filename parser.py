@@ -94,13 +94,18 @@ STREAMING_PLATFORMS = [
     "Prime Video",
     "Peacock",
     "Shudder",
+    "Sundance Now",
     "Mubi",
     "Max",
+    "TheGuardian.com (Free)",
 ]
 
 
 def get_release_type(release_info):
     text = release_info.lower()
+
+    if "(free)" in text:
+        return "free"
 
     if "$" in text:
         has_purchase = "sale" in text
@@ -115,14 +120,24 @@ def get_release_type(release_info):
 
         return "unknown"
 
-    return "subscription"
+    if text.strip() in {platform.lower() for platform in STREAMING_PLATFORMS}:
+        return "subscription"
+
+    return "unknown"
 
 
 def is_release_info(text):
+    text = text.strip()
+
     if "$" in text:
         return True
 
-    return text.strip() in STREAMING_PLATFORMS
+    if text.lower() in {platform.lower() for platform in STREAMING_PLATFORMS}:
+        return True
+
+    # Keep unfamiliar short release sources instead of dropping their films.
+    # Sentence-like text is unlikely to be a platform/source label.
+    return bool(text) and len(text) <= 100 and not re.search(r"[.!?]$", text)
 
 
 def parse_article(url):
